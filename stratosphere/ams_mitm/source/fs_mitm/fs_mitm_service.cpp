@@ -96,13 +96,12 @@ namespace ams::mitm::fs {
             /* Open the SD card using fs.mitm's session. */
             FsFileSystem sd_fs;
             R_TRY(fsOpenSdCardFileSystem(std::addressof(sd_fs)));
-            const sf::cmif::DomainObjectId target_object_id{serviceGetObjectId(std::addressof(sd_fs.s))};
             std::unique_ptr<fs::fsa::IFileSystem> sd_ifs = std::make_unique<fs::RemoteFileSystem>(sd_fs);
 
             auto subdir_fs = std::make_unique<fssystem::SubDirectoryFileSystem>(std::move(sd_ifs));
             R_TRY(subdir_fs->Initialize(AtmosphereHblWebContentDirPath));
 
-            out.SetValue(MakeSharedFileSystem(std::make_shared<fs::ReadOnlyFileSystem>(std::move(subdir_fs)), false), target_object_id);
+            out.SetValue(MakeSharedFileSystem(std::make_shared<fs::ReadOnlyFileSystem>(std::move(subdir_fs)), false));
             R_SUCCEED();
         }
 
@@ -113,7 +112,6 @@ namespace ams::mitm::fs {
             /* Open the SD card using fs.mitm's session. */
             FsFileSystem sd_fs;
             R_TRY(fsOpenSdCardFileSystem(std::addressof(sd_fs)));
-            const sf::cmif::DomainObjectId target_object_id{serviceGetObjectId(std::addressof(sd_fs.s))};
             std::unique_ptr<fs::fsa::IFileSystem> sd_ifs = std::make_unique<fs::RemoteFileSystem>(sd_fs);
 
             /* Format the subdirectory path. */
@@ -130,7 +128,7 @@ namespace ams::mitm::fs {
 
                 std::shared_ptr<fs::fsa::IFileSystem> new_fs = nullptr;
 
-                /* Try to open the existing fs. */
+                /* Try to open the existing fs on the client's forwarded fsp-srv session. */
                 FsFileSystem base_fs;
                 bool opened_base_fs = false;
                 if (with_attributes) {
@@ -142,14 +140,15 @@ namespace ams::mitm::fs {
                 }
 
                 if (opened_base_fs) {
-                    /* Create a layered adapter. */
+                    const sf::cmif::DomainObjectId target_object_id{serviceGetObjectId(std::addressof(base_fs.s))};
+                    /* Create a layered adapter preserving base_fs's domain ID on m_forward_service. */
                     new_fs = std::make_shared<ReadOnlyLayeredFileSystem>(std::move(subdir_fs), std::make_unique<fs::RemoteFileSystem>(base_fs));
+                    out.SetValue(MakeSharedFileSystem(std::move(new_fs), false), target_object_id);
                 } else {
-                    /* Without an existing FS, just make a read only adapter to the subdirectory. */
+                    /* Without a forwarded base FS, allocate a fresh high domain ID via ReserveIds. */
                     new_fs = std::make_shared<fs::ReadOnlyFileSystem>(std::move(subdir_fs));
+                    out.SetValue(MakeSharedFileSystem(std::move(new_fs), false));
                 }
-
-                out.SetValue(MakeSharedFileSystem(std::move(new_fs), false), target_object_id);
             }
 
             R_SUCCEED();
@@ -266,8 +265,17 @@ namespace ams::mitm::fs {
         /* Mount the SD card using fs.mitm's session. */
         FsFileSystem sd_fs;
         R_TRY(fsOpenSdCardFileSystem(std::addressof(sd_fs)));
-        const sf::cmif::DomainObjectId target_object_id{serviceGetObjectId(std::addressof(sd_fs.s))};
         std::shared_ptr<fs::fsa::IFileSystem> sd_ifs = std::make_shared<fs::RemoteFileSystem>(sd_fs);
+
+        /* Query bounded quota from BIS save before releasing BIS handle early. */
+        constexpr const fs::Path root_path = fs::MakeConstantPath("/");
+        s64 save_quota_bytes = 64_MB;
+        if (save_ifs != nullptr) {
+            s64 bis_total = 0;
+            if (R_SUCCEEDED(save_ifs->GetTotalSpaceSize(std::addressof(bis_total), root_path)) && bis_total > 0) {
+                save_quota_bytes = bis_total;
+            }
+        }
 
         /* Verify that we can open the save directory, and that it exists. */
         const ncm::ProgramId application_id = attribute.program_id == ncm::InvalidProgramId ? m_client_info.program_id : attribute.program_id;
@@ -291,34 +299,61 @@ namespace ams::mitm::fs {
         /* If neither BIS nor the SD save directory has this save yet, forward to fsp-srv so standard creation runs. */
         R_UNLESS(!is_new_save || save_ifs != nullptr, sm::mitm::ResultShouldForwardToSession());
 
+        /* Release BIS handle early unless we need it to seed a new SD save directory. */
+        if (!is_new_save) {
+            save_ifs.reset();
+        }
+
         /* Ensure the directory exists. */
         R_TRY(fssystem::EnsureDirectory(sd_ifs.get(), save_dir_path));
 
-        /* Create directory savedata filesystem. */
-        auto subdir_fs = std::make_unique<fssystem::SubDirectoryFileSystem>(sd_ifs);
-        R_TRY(subdir_fs->Initialize(save_dir_path));
+        std::unique_ptr<fssystem::DirectorySaveDataFileSystem> dirsave_ifs = nullptr;
+        if (!read_only || is_new_save) {
+            /* Create directory savedata filesystem. */
+            auto subdir_fs = std::make_unique<fssystem::SubDirectoryFileSystem>(sd_ifs);
+            R_TRY(subdir_fs->Initialize(save_dir_path));
 
-        std::unique_ptr<fssystem::DirectorySaveDataFileSystem> dirsave_ifs = std::make_unique<fssystem::DirectorySaveDataFileSystem>(std::move(subdir_fs));
+            dirsave_ifs = std::make_unique<fssystem::DirectorySaveDataFileSystem>(std::move(subdir_fs));
 
-        /* Ensure correct directory savedata filesystem state. */
-        R_TRY(dirsave_ifs->Initialize(true, true, true));
+            /* Ensure correct directory savedata filesystem state. */
+            R_TRY(dirsave_ifs->Initialize(true, true, true));
 
-        /* If it's the first time we're making the save, copy existing savedata over and commit /1 -> /0. */
-        if (is_new_save && save_ifs != nullptr) {
-            fs::DirectoryEntry work_entry;
-            constexpr const fs::Path root_path = fs::MakeConstantPath("/");
-
-            u8 savedata_copy_buffer[2_KB];
-            if (R_SUCCEEDED(fssystem::CopyDirectoryRecursively(dirsave_ifs.get(), save_ifs.get(), root_path, root_path, std::addressof(work_entry), savedata_copy_buffer, sizeof(savedata_copy_buffer)))) {
-                R_DISCARD(dirsave_ifs->Commit());
+            /* If it's the first time we're making the save, copy existing savedata over and commit /1 -> /0. */
+            if (is_new_save && save_ifs != nullptr) {
+                fs::DirectoryEntry work_entry;
+                fssystem::PooledBuffer copy_buf;
+                copy_buf.AllocateParticularlyLarge(64_KB, 4_KB);
+                if (R_SUCCEEDED(fssystem::CopyDirectoryRecursively(dirsave_ifs.get(), save_ifs.get(), root_path, root_path, std::addressof(work_entry), copy_buf.GetBuffer(), copy_buf.GetSize()))) {
+                    R_DISCARD(dirsave_ifs->Commit());
+                }
+                save_ifs.reset();
             }
         }
 
-        /* Set output. */
+        /* Set output without passing foreign sd_fs target_object_id to the client's domain. */
         if (read_only) {
-            out.SetValue(MakeSharedFileSystem(std::make_shared<fs::ReadOnlyFileSystem>(std::move(dirsave_ifs)), false), target_object_id);
+            /* Release write lock file before exposing read-only committed view. */
+            dirsave_ifs.reset();
+
+            constexpr const fs::Path committed_rel = fs::MakeConstantPath("/0");
+            constexpr const fs::Path working_rel   = fs::MakeConstantPath("/1");
+            fs::Path ro_dir_path;
+            R_TRY(ro_dir_path.Combine(save_dir_path, committed_rel));
+            {
+                fs::DirectoryEntryType ent;
+                if (R_FAILED(sd_ifs->GetEntryType(std::addressof(ent), ro_dir_path))) {
+                    R_TRY(ro_dir_path.Combine(save_dir_path, working_rel));
+                }
+            }
+
+            auto ro_subdir_fs = std::make_unique<fssystem::SubDirectoryFileSystem>(sd_ifs);
+            R_TRY(ro_subdir_fs->Initialize(ro_dir_path));
+
+            auto quota_fs = std::make_unique<CowQuotaSaveDataFileSystem>(std::move(ro_subdir_fs), save_quota_bytes);
+            out.SetValue(MakeSharedFileSystem(std::make_shared<fs::ReadOnlyFileSystem>(std::move(quota_fs)), false));
         } else {
-            out.SetValue(MakeSharedFileSystem(std::shared_ptr<fs::fsa::IFileSystem>(std::move(dirsave_ifs)), false), target_object_id);
+            auto quota_fs = std::make_shared<CowQuotaSaveDataFileSystem>(std::move(dirsave_ifs), save_quota_bytes);
+            out.SetValue(MakeSharedFileSystem(std::shared_ptr<fs::fsa::IFileSystem>(std::move(quota_fs)), false));
         }
         R_SUCCEED();
     }
@@ -432,11 +467,42 @@ namespace ams::mitm::fs {
         return g_is_cow_user;
     }
 
+    namespace {
+
+        struct FlagCacheEntry {
+            char name[64];
+            bool value;
+            bool valid;
+            s64  tick_val;
+        };
+
+        constinit os::SdkMutex g_flag_cache_lock;
+        constinit FlagCacheEntry g_flag_cache[8] = {};
+        constinit size_t g_flag_cache_next = 0;
+
+    }
+
     bool HasCowOrGlobalFlag(const char *flag_file_name) {
         if (flag_file_name == nullptr || flag_file_name[0] == '\0') {
             return false;
         }
 
+        const bool allow_cache = mitm::IsInitialized();
+        const size_t name_len = std::strlen(flag_file_name);
+        if (allow_cache && name_len < sizeof(FlagCacheEntry::name)) {
+            const os::Tick now = os::GetSystemTick();
+            std::scoped_lock lk(g_flag_cache_lock);
+            for (const auto &entry : g_flag_cache) {
+                if (entry.valid && std::strcmp(entry.name, flag_file_name) == 0) {
+                    if ((now - os::Tick(entry.tick_val)).ToTimeSpan() < TimeSpan::FromSeconds(2)) {
+                        return entry.value;
+                    }
+                    break;
+                }
+            }
+        }
+
+        bool found = false;
         if (emummc::IsActive()) {
             const char *file_path = emummc::GetFilePath();
             if (file_path != nullptr && file_path[0] != '\0') {
@@ -444,14 +510,38 @@ namespace ams::mitm::fs {
                 char overlay_flag_path[ams::fs::EntryNameLengthMax + 1];
                 util::SNPrintf(overlay_flag_path, sizeof(overlay_flag_path), "/%s/%s", rel_base, flag_file_name);
                 if (mitm::fs::HasSdFile(overlay_flag_path)) {
-                    return true;
+                    found = true;
                 }
             }
         }
 
-        char global_flag_path[ams::fs::EntryNameLengthMax + 1];
-        util::SNPrintf(global_flag_path, sizeof(global_flag_path), "/atmosphere/flags/%s", flag_file_name);
-        return mitm::fs::HasSdFile(global_flag_path);
+        if (!found) {
+            char global_flag_path[ams::fs::EntryNameLengthMax + 1];
+            util::SNPrintf(global_flag_path, sizeof(global_flag_path), "/atmosphere/flags/%s", flag_file_name);
+            found = mitm::fs::HasSdFile(global_flag_path);
+        }
+
+        if (allow_cache && name_len < sizeof(FlagCacheEntry::name)) {
+            const os::Tick now = os::GetSystemTick();
+            std::scoped_lock lk(g_flag_cache_lock);
+            FlagCacheEntry *slot = nullptr;
+            for (auto &entry : g_flag_cache) {
+                if (entry.valid && std::strcmp(entry.name, flag_file_name) == 0) {
+                    slot = std::addressof(entry);
+                    break;
+                }
+            }
+            if (slot == nullptr) {
+                slot = std::addressof(g_flag_cache[g_flag_cache_next % util::size(g_flag_cache)]);
+                ++g_flag_cache_next;
+            }
+            util::Strlcpy(slot->name, flag_file_name, sizeof(slot->name));
+            slot->value    = found;
+            slot->valid    = true;
+            slot->tick_val = now.GetInt64Value();
+        }
+
+        return found;
     }
 
     bool ShouldBlockUserContentWrites() {

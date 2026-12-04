@@ -33,6 +33,7 @@ namespace ams::fssystem {
             bool m_is_journaling_supported   = false;
             bool m_is_multi_commit_supported = false;
             bool m_is_journaling_enabled     = false;
+            bool m_is_dirty                  = false;
 
             /* Extension member to ensure proper savedata locking. */
             std::unique_ptr<fs::fsa::IFile> m_lock_file = nullptr;
@@ -44,6 +45,8 @@ namespace ams::fssystem {
             Result SynchronizeDirectory(const fs::Path &dst, const fs::Path &src);
             Result ResolvePath(fs::Path *out, const fs::Path &path);
             Result AcquireLockFile();
+            Result MarkDirty();
+            Result MarkClean();
         public:
             void DecrementWriteOpenFileCount();
         public:

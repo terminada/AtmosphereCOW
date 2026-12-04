@@ -682,4 +682,96 @@ namespace ams::mitm::fs {
             }
     };
 
+    /*
+     * SaveData Quota Adapter for SD-Redirected Saves (cowMMC):
+     *   - Reports bounded BIS savedata total/free sizes instead of raw SD card
+     *     capacity (64-512 GiB) so games checking save quotas or casting to
+     *     32-bit values never overflow or fail startup checks.
+     */
+    class CowQuotaSaveDataFileSystem : public ams::fs::fsa::IFileSystem {
+        private:
+            std::unique_ptr<ams::fs::fsa::IFileSystem> m_base_fs;
+            s64 m_quota_bytes;
+        public:
+            explicit CowQuotaSaveDataFileSystem(std::unique_ptr<ams::fs::fsa::IFileSystem> base_fs, s64 quota_bytes)
+                : m_base_fs(std::move(base_fs)), m_quota_bytes(quota_bytes) { /* ... */ }
+
+            virtual ~CowQuotaSaveDataFileSystem() { /* ... */ }
+        private:
+            virtual Result DoCreateFile(const ams::fs::Path &path, s64 size, int flags) override final {
+                R_RETURN(m_base_fs->CreateFile(path, size, flags));
+            }
+
+            virtual Result DoDeleteFile(const ams::fs::Path &path) override final {
+                R_RETURN(m_base_fs->DeleteFile(path));
+            }
+
+            virtual Result DoCreateDirectory(const ams::fs::Path &path) override final {
+                R_RETURN(m_base_fs->CreateDirectory(path));
+            }
+
+            virtual Result DoDeleteDirectory(const ams::fs::Path &path) override final {
+                R_RETURN(m_base_fs->DeleteDirectory(path));
+            }
+
+            virtual Result DoDeleteDirectoryRecursively(const ams::fs::Path &path) override final {
+                R_RETURN(m_base_fs->DeleteDirectoryRecursively(path));
+            }
+
+            virtual Result DoRenameFile(const ams::fs::Path &old_path, const ams::fs::Path &new_path) override final {
+                R_RETURN(m_base_fs->RenameFile(old_path, new_path));
+            }
+
+            virtual Result DoRenameDirectory(const ams::fs::Path &old_path, const ams::fs::Path &new_path) override final {
+                R_RETURN(m_base_fs->RenameDirectory(old_path, new_path));
+            }
+
+            virtual Result DoGetEntryType(ams::fs::DirectoryEntryType *out, const ams::fs::Path &path) override final {
+                R_RETURN(m_base_fs->GetEntryType(out, path));
+            }
+
+            virtual Result DoOpenFile(std::unique_ptr<ams::fs::fsa::IFile> *out_file, const ams::fs::Path &path, ams::fs::OpenMode mode) override final {
+                R_RETURN(m_base_fs->OpenFile(out_file, path, mode));
+            }
+
+            virtual Result DoOpenDirectory(std::unique_ptr<ams::fs::fsa::IDirectory> *out_dir, const ams::fs::Path &path, ams::fs::OpenDirectoryMode mode) override final {
+                R_RETURN(m_base_fs->OpenDirectory(out_dir, path, mode));
+            }
+
+            virtual Result DoCommit() override final {
+                R_RETURN(m_base_fs->Commit());
+            }
+
+            virtual Result DoGetFreeSpaceSize(s64 *out, const ams::fs::Path &path) override final {
+                s64 free_sz = 0;
+                R_TRY(m_base_fs->GetFreeSpaceSize(std::addressof(free_sz), path));
+                if (m_quota_bytes > 0 && free_sz > m_quota_bytes) {
+                    free_sz = m_quota_bytes;
+                }
+                *out = free_sz;
+                R_SUCCEED();
+            }
+
+            virtual Result DoGetTotalSpaceSize(s64 *out, const ams::fs::Path &path) override final {
+                if (m_quota_bytes > 0) {
+                    AMS_UNUSED(path);
+                    *out = m_quota_bytes;
+                    R_SUCCEED();
+                }
+                R_RETURN(m_base_fs->GetTotalSpaceSize(out, path));
+            }
+
+            virtual Result DoCleanDirectoryRecursively(const ams::fs::Path &path) override final {
+                R_RETURN(m_base_fs->CleanDirectoryRecursively(path));
+            }
+
+            virtual Result DoGetFileTimeStampRaw(ams::fs::FileTimeStampRaw *out, const ams::fs::Path &path) override final {
+                R_RETURN(m_base_fs->GetFileTimeStampRaw(out, path));
+            }
+
+            virtual Result DoQueryEntry(char *dst, size_t dst_size, const char *src, size_t src_size, ams::fs::fsa::QueryId query, const ams::fs::Path &path) override final {
+                R_RETURN(m_base_fs->QueryEntry(dst, dst_size, src, src_size, query, path));
+            }
+    };
+
 }

@@ -36,9 +36,9 @@ extern "C" {
 #define COW_L2_MASK               (COW_L2_ENTRIES - 1U)          /* 0xFFF */
 #define COW_L2_ENTRIES_PER_SECT   (COW_SECTOR_SIZE / sizeof(uint32_t)) /* 128 entries per 512B sector */
 
-/* In-RAM LRU Cache of L2 Pages inside emummc.kip .bss (8 * 16 KB = 128 KB) */
+/* In-RAM LRU Cache of L2 Pages inside emummc.kip .bss (16 * 16 KB = 256 KB) */
 #ifndef COW_L2_CACHE_WAYS
-#define COW_L2_CACHE_WAYS         8U
+#define COW_L2_CACHE_WAYS         16U
 #endif
 
 /* Reserved Superblock Slots at start of cowMMC pool region */
@@ -171,6 +171,7 @@ typedef struct {
     cow_io_ops_t       io;
     cow_header_t       hdr;
     uint32_t           active_sb_slot;        /* 0 or 1 */
+    uint8_t            l1_slot_dirty_mask;    /* Bit 0/1: on-disk L1 copy out-of-date vs RAM */
     uint64_t           lru_tick;
 
     /* Resolved runtime geometry */
@@ -182,7 +183,7 @@ typedef struct {
     /* Full L1 Table in RAM (up to 32 KiB for 512 GiB virtual NAND) */
     uint32_t           l1_table[COW_L1_ENTRIES] __attribute__((aligned(8)));
 
-    /* LRU Cache of L2 Pages in RAM (8 * 16 KiB = 128 KiB) */
+    /* LRU Cache of L2 Pages in RAM (16 * 16 KiB = 256 KiB) */
     cow_l2_cache_way_t l2_cache[COW_L2_CACHE_WAYS] __attribute__((aligned(8)));
 
     /* 16 KiB Bounce Buffer for partial-block (< 32 sectors) copy-up writes */

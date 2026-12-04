@@ -135,7 +135,6 @@ static bool _file_based_gpp_raw_rw(void *buf, unsigned int sector, unsigned int 
      * contents so an in-flight multi-sector FS.kip DMA buffer is never clobbered.
      */
     if (_current_accessor != NULL &&
-        num_sectors <= COW_BLOCK_SECTORS &&
         !sdmmc_calculate_dma_addr(_current_accessor, buf, num_sectors))
     {
         int dma_idx = sdmmc_calculate_fitting_dma_index(_current_accessor, num_sectors);

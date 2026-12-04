@@ -986,14 +986,14 @@ static int _sdmmc_execute_cmd_inner(sdmmc_t *sdmmc, sdmmc_cmd_t *cmd, sdmmc_req_
 		}
 		else
 		{
+			void* dma_addr = &_current_accessor->parent->dmaBuffers[sdmmc->last_dma_idx].device_addr_buffer[0];
 			if(req->is_write)
 			{
-				void* dma_addr = &_current_accessor->parent->dmaBuffers[sdmmc->last_dma_idx].device_addr_buffer[0];
 				memcpy(dma_addr, req->buf, req->blksize * blkcnt);
-
-				// Flush to phys
-				armDCacheFlush(dma_addr, req->blksize * blkcnt);
 			}
+
+			// Clean+invalidate DMA staging buffer before write OR read DMA
+			armDCacheFlush(dma_addr, req->blksize * blkcnt);
 		}
 
 		is_data_present = true;

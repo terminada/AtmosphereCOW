@@ -109,8 +109,10 @@ namespace ams::sf::cmif {
     ServerDomainManager::EntryManager::EntryManager(DomainEntryStorage *entry_storage, size_t entry_count) : m_lock() {
         m_entries = reinterpret_cast<Entry *>(entry_storage);
         m_num_entries = entry_count;
-        for (size_t i = 0; i < m_num_entries; i++) {
-            m_free_list.push_back(*std::construct_at(m_entries + i));
+        /* Push entries in reverse order so AllocateEntry() hands out high IDs (m_num_entries, ...)
+         * while ReserveSpecificIds() for forwarded FS.kip domain objects keeps low IDs (1, 2, ...). */
+        for (size_t i = m_num_entries; i > 0; i--) {
+            m_free_list.push_back(*std::construct_at(m_entries + (i - 1)));
         }
     }
 
@@ -136,7 +138,12 @@ namespace ams::sf::cmif {
         std::scoped_lock lk(m_lock);
         AMS_ABORT_UNLESS(entry->owner == nullptr);
         AMS_ABORT_UNLESS(!entry->object);
-        m_free_list.push_front(*entry);
+        const size_t index = static_cast<size_t>(entry - m_entries);
+        if (index >= (m_num_entries / 2)) {
+            m_free_list.push_front(*entry);
+        } else {
+            m_free_list.push_back(*entry);
+        }
     }
 
     void ServerDomainManager::EntryManager::AllocateSpecificEntries(const DomainObjectId *ids, size_t count) {

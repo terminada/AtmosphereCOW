@@ -19,13 +19,14 @@ namespace ams::fssystem {
 
     namespace {
 
-        constexpr size_t IdealWorkBufferSize   = 1_MB;
+        constexpr size_t IdealWorkBufferSize   = 128_KB;
         constexpr size_t MinimumWorkBufferSize = 1_KB;
 
         constexpr const fs::Path CommittedDirectoryPath     = fs::MakeConstantPath("/0");
         constexpr const fs::Path WorkingDirectoryPath       = fs::MakeConstantPath("/1");
         constexpr const fs::Path SynchronizingDirectoryPath = fs::MakeConstantPath("/_");
         constexpr const fs::Path LockFilePath               = fs::MakeConstantPath("/.lock");
+        constexpr const fs::Path CleanMarkerFilePath        = fs::MakeConstantPath("/.clean");
 
         class DirectorySaveDataFile : public fs::fsa::IFile, public fs::impl::Newable {
             private:
@@ -87,6 +88,7 @@ namespace ams::fssystem {
         fs::DirectoryEntryType type;
 
         /* Check that the working directory exists. */
+        bool created_new = false;
         R_TRY_CATCH(m_base_fs->GetEntryType(std::addressof(type), WorkingDirectoryPath)) {
             /* If path isn't found, create working directory and committed directory. */
             R_CATCH(fs::ResultPathNotFound) {
@@ -95,24 +97,41 @@ namespace ams::fssystem {
                 if (m_is_journaling_supported) {
                     R_TRY(m_base_fs->CreateDirectory(CommittedDirectoryPath));
                 }
+
+                created_new = true;
             }
         } R_END_TRY_CATCH;
 
+        /* Mark clean by default; dirtiness is tracked per mount when journaling is active. */
+        m_is_dirty = false;
+
         /* If we support journaling, we need to set up the committed directory. */
         if (m_is_journaling_supported) {
+            if (created_new) {
+                R_DISCARD(this->MarkClean());
+                R_SUCCEED();
+            }
+
             /* Now check for the committed directory. */
             R_TRY_CATCH(m_base_fs->GetEntryType(std::addressof(type), CommittedDirectoryPath)) {
                 /* Committed doesn't exist, so synchronize and rename. */
                 R_CATCH(fs::ResultPathNotFound) {
                     R_TRY(this->SynchronizeDirectory(SynchronizingDirectoryPath, WorkingDirectoryPath));
                     R_TRY(m_base_fs->RenameDirectory(SynchronizingDirectoryPath, CommittedDirectoryPath));
+                    R_DISCARD(this->MarkClean());
                     R_SUCCEED();
                 }
             } R_END_TRY_CATCH;
 
-            /* The committed directory exists, so if we should, synchronize it to the working directory. */
+            /* The committed directory exists, so if we should, synchronize it to the working directory unless already clean. */
             if (m_is_journaling_enabled) {
-                R_TRY(this->SynchronizeDirectory(WorkingDirectoryPath, CommittedDirectoryPath));
+                fs::DirectoryEntryType clean_type;
+                const bool has_clean_marker = R_SUCCEEDED(m_base_fs->GetEntryType(std::addressof(clean_type), CleanMarkerFilePath)) &&
+                                              clean_type == fs::DirectoryEntryType_File;
+                if (!has_clean_marker) {
+                    R_TRY(this->SynchronizeDirectory(WorkingDirectoryPath, CommittedDirectoryPath));
+                    R_DISCARD(this->MarkClean());
+                }
             }
         }
 
@@ -166,6 +185,28 @@ namespace ams::fssystem {
         --m_open_writable_files;
     }
 
+    Result DirectorySaveDataFileSystem::MarkDirty() {
+        if (!m_is_dirty) {
+            if (m_is_journaling_supported && m_is_journaling_enabled) {
+                R_TRY_CATCH(m_base_fs->DeleteFile(CleanMarkerFilePath)) {
+                    R_CATCH(fs::ResultPathNotFound) { /* Clean marker already absent. */ }
+                } R_END_TRY_CATCH;
+            }
+            m_is_dirty = true;
+        }
+        R_SUCCEED();
+    }
+
+    Result DirectorySaveDataFileSystem::MarkClean() {
+        if (m_is_journaling_supported && m_is_journaling_enabled) {
+            R_TRY_CATCH(m_base_fs->CreateFile(CleanMarkerFilePath, 0)) {
+                R_CATCH(fs::ResultPathAlreadyExists) { /* Clean marker already present. */ }
+            } R_END_TRY_CATCH;
+        }
+        m_is_dirty = false;
+        R_SUCCEED();
+    }
+
     Result DirectorySaveDataFileSystem::DoCreateFile(const fs::Path &path, s64 size, int option) {
         /* Resolve the final path. */
         fs::Path resolved;
@@ -174,6 +215,7 @@ namespace ams::fssystem {
         /* Lock ourselves. */
         std::scoped_lock lk(m_accessor_mutex);
 
+        R_TRY(this->MarkDirty());
         R_RETURN(m_base_fs->CreateFile(resolved, size, option));
     }
     Result DirectorySaveDataFileSystem::DoDeleteFile(const fs::Path &path) {
@@ -184,6 +226,7 @@ namespace ams::fssystem {
         /* Lock ourselves. */
         std::scoped_lock lk(m_accessor_mutex);
 
+        R_TRY(this->MarkDirty());
         R_RETURN(m_base_fs->DeleteFile(resolved));
     }
 
@@ -195,6 +238,7 @@ namespace ams::fssystem {
         /* Lock ourselves. */
         std::scoped_lock lk(m_accessor_mutex);
 
+        R_TRY(this->MarkDirty());
         R_RETURN(m_base_fs->CreateDirectory(resolved));
     }
 
@@ -206,6 +250,7 @@ namespace ams::fssystem {
         /* Lock ourselves. */
         std::scoped_lock lk(m_accessor_mutex);
 
+        R_TRY(this->MarkDirty());
         R_RETURN(m_base_fs->DeleteDirectory(resolved));
     }
 
@@ -217,6 +262,7 @@ namespace ams::fssystem {
         /* Lock ourselves. */
         std::scoped_lock lk(m_accessor_mutex);
 
+        R_TRY(this->MarkDirty());
         R_RETURN(m_base_fs->DeleteDirectoryRecursively(resolved));
     }
 
@@ -230,6 +276,7 @@ namespace ams::fssystem {
         /* Lock ourselves. */
         std::scoped_lock lk(m_accessor_mutex);
 
+        R_TRY(this->MarkDirty());
         R_RETURN(m_base_fs->RenameFile(old_resolved, new_resolved));
     }
 
@@ -243,6 +290,7 @@ namespace ams::fssystem {
         /* Lock ourselves. */
         std::scoped_lock lk(m_accessor_mutex);
 
+        R_TRY(this->MarkDirty());
         R_RETURN(m_base_fs->RenameDirectory(old_resolved, new_resolved));
     }
 
@@ -268,6 +316,11 @@ namespace ams::fssystem {
         /* Open base file. */
         std::unique_ptr<fs::fsa::IFile> base_file;
         R_TRY(m_base_fs->OpenFile(std::addressof(base_file), resolved, mode));
+
+        /* Mark dirty before constructing DirectorySaveDataFile so its destructor cannot re-lock m_accessor_mutex on error. */
+        if (mode & fs::OpenMode_Write) {
+            R_TRY(this->MarkDirty());
+        }
 
         /* Make DirectorySaveDataFile. */
         std::unique_ptr<fs::fsa::IFile> file = std::make_unique<DirectorySaveDataFile>(std::move(base_file), this, mode);
@@ -305,6 +358,14 @@ namespace ams::fssystem {
         /* Check that there are no open files blocking the commit. */
         R_UNLESS(m_open_writable_files == 0, fs::ResultWriteModeFileNotClosed());
 
+        /* Skip redundant /0 <- /1 copy when nothing was modified since open/last commit. */
+        R_SUCCEED_IF(!m_is_dirty);
+
+        /* Remove clean marker defensively before mutating /0. */
+        R_TRY_CATCH(m_base_fs->DeleteFile(CleanMarkerFilePath)) {
+            R_CATCH(fs::ResultPathNotFound) { /* Clean marker already absent. */ }
+        } R_END_TRY_CATCH;
+
         /* Remove the previous commit by renaming the folder. */
         R_TRY(fssystem::RetryFinitelyForTargetLocked([&] () ALWAYS_INLINE_LAMBDA { R_RETURN(m_base_fs->RenameDirectory(CommittedDirectoryPath, SynchronizingDirectoryPath)); }));
 
@@ -313,6 +374,8 @@ namespace ams::fssystem {
 
         /* Rename the synchronized directory to commit it. */
         R_TRY(fssystem::RetryFinitelyForTargetLocked([&] () ALWAYS_INLINE_LAMBDA { R_RETURN(m_base_fs->RenameDirectory(SynchronizingDirectoryPath, CommittedDirectoryPath)); }));
+
+        R_DISCARD(this->MarkClean());
 
         R_SUCCEED();
     }
@@ -343,6 +406,7 @@ namespace ams::fssystem {
         /* Lock ourselves. */
         std::scoped_lock lk(m_accessor_mutex);
 
+        R_TRY(this->MarkDirty());
         R_RETURN(m_base_fs->CleanDirectoryRecursively(resolved));
     }
 
@@ -358,6 +422,13 @@ namespace ams::fssystem {
     Result DirectorySaveDataFileSystem::DoRollback() {
         /* On non-journaled savedata, there's nothing to roll back to. */
         R_SUCCEED_IF(!m_is_journaling_supported);
+
+        /* Force re-synchronization from /0 -> /1 even if /.clean existed. */
+        {
+            std::scoped_lock lk(m_accessor_mutex);
+            m_is_dirty = true;
+            R_DISCARD(m_base_fs->DeleteFile(CleanMarkerFilePath));
+        }
 
         /* Perform a re-initialize. */
         R_RETURN(this->Initialize(m_is_journaling_supported, m_is_multi_commit_supported, m_is_journaling_enabled));
